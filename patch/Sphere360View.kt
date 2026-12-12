@@ -1,0 +1,165 @@
+package app.yt360
+
+import android.app.Activity
+import android.content.Context
+import android.graphics.SurfaceTexture
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.nio.ShortBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+/** Pemutar 360°: video equirectangular dipetakan ke bola, kamera di tengah. Geser = putar, cubit = zoom, gyro opsional. */
+class Sphere360View(c: Context) : GLSurfaceView(c), GLSurfaceView.Renderer, SensorEventListener {
+    var onSurface: ((Surface) -> Unit)? = null
+    var onTap: (() -> Unit)? = null
+    var gyro = false
+        set(v) { field = v; ref = null; if (v) reg() else sm.unregisterListener(this) }
+
+    private val sm = c.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val rv: Sensor? = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        ?: sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    @Volatile private var gm = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    @Volatile private var newFrame = false
+    private var ref: FloatArray? = null
+    private var lastRot = -1
+    private var yaw = 0f; private var pitch = 0f; private var fov = 60f; private var aspect = 1f
+    private var tex = 0; private var prog = 0; private var st: SurfaceTexture? = null
+    private var aPos = 0; private var aTex = 0; private var uMvp = 0; private var uSt = 0
+    private val stm = FloatArray(16); private val proj = FloatArray(16); private val mvp = FloatArray(16)
+    private val t = FloatArray(16); private val view = FloatArray(16)
+    private lateinit var vb: FloatBuffer; private lateinit var ib: ShortBuffer; private var nIdx = 0
+    private var lx = 0f; private var ly = 0f
+
+    private val sg = ScaleGestureDetector(c, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(d: ScaleGestureDetector): Boolean { fov = (fov / d.scaleFactor).coerceIn(30f, 100f); return true }
+    })
+    private val gd = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent) = true
+        override fun onSingleTapUp(e: MotionEvent): Boolean { onTap?.invoke(); return true }
+    })
+
+    init {
+        setEGLContextClientVersion(2)
+        setRenderer(this)
+        buildMesh()
+    }
+
+    private fun reg() { rv?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) } }
+    override fun onResume() { super.onResume(); if (gyro) { ref = null; reg() } }
+    override fun onPause() { super.onPause(); sm.unregisterListener(this) }
+
+    private fun buildMesh() {
+        val n = 32; val m = 64
+        val v = FloatArray((n + 1) * (m + 1) * 5); var k = 0
+        for (i in 0..n) {
+            val th = PI * i / n
+            for (j in 0..m) {
+                val ph = 2 * PI * j / m
+                v[k++] = (-sin(th) * sin(ph)).toFloat(); v[k++] = cos(th).toFloat(); v[k++] = (sin(th) * cos(ph)).toFloat()
+                v[k++] = j.toFloat() / m; v[k++] = 1f - i.toFloat() / n
+            }
+        }
+        val idx = ArrayList<Short>()
+        for (i in 0 until n) for (j in 0 until m) {
+            val a = i * (m + 1) + j; val b = a + m + 1
+            idx += listOf(a, b, a + 1, b, b + 1, a + 1).map { it.toShort() }
+        }
+        nIdx = idx.size
+        vb = ByteBuffer.allocateDirect(v.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(v); position(0) }
+        ib = ByteBuffer.allocateDirect(nIdx * 2).order(ByteOrder.nativeOrder()).asShortBuffer().apply { put(idx.toShortArray()); position(0) }
+    }
+
+    private fun sh(type: Int, src: String) = GLES20.glCreateShader(type).also { GLES20.glShaderSource(it, src); GLES20.glCompileShader(it) }
+
+    override fun onSurfaceCreated(g: GL10?, c: EGLConfig?) {
+        val vs = sh(GLES20.GL_VERTEX_SHADER, """
+            uniform mat4 uMvp; uniform mat4 uSt; attribute vec3 aPos; attribute vec2 aTex; varying vec2 vTex;
+            void main(){ gl_Position = uMvp*vec4(aPos,1.0); vTex = (uSt*vec4(aTex,0.0,1.0)).xy; }""")
+        val fs = sh(GLES20.GL_FRAGMENT_SHADER, """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float; varying vec2 vTex; uniform samplerExternalOES uTex;
+            void main(){ gl_FragColor = texture2D(uTex, vTex); }""")
+        prog = GLES20.glCreateProgram().also { GLES20.glAttachShader(it, vs); GLES20.glAttachShader(it, fs); GLES20.glLinkProgram(it) }
+        aPos = GLES20.glGetAttribLocation(prog, "aPos"); aTex = GLES20.glGetAttribLocation(prog, "aTex")
+        uMvp = GLES20.glGetUniformLocation(prog, "uMvp"); uSt = GLES20.glGetUniformLocation(prog, "uSt")
+        val ids = IntArray(1); GLES20.glGenTextures(1, ids, 0); tex = ids[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        st?.release()
+        val s = SurfaceTexture(tex).also { it.setOnFrameAvailableListener { newFrame = true } }
+        st = s
+        val surface = Surface(s)
+        post { onSurface?.invoke(surface) }
+    }
+
+    override fun onSurfaceChanged(g: GL10?, w: Int, h: Int) { GLES20.glViewport(0, 0, w, h); aspect = w.toFloat() / h }
+
+    override fun onDrawFrame(g: GL10?) {
+        if (newFrame) { st?.updateTexImage(); st?.getTransformMatrix(stm); newFrame = false }
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        Matrix.setIdentityM(t, 0); Matrix.rotateM(t, 0, pitch, 1f, 0f, 0f); Matrix.rotateM(t, 0, yaw, 0f, 1f, 0f)
+        if (gyro) Matrix.multiplyMM(view, 0, t, 0, gm, 0) else System.arraycopy(t, 0, view, 0, 16)
+        Matrix.perspectiveM(proj, 0, fov, aspect, 0.1f, 10f)
+        Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
+        GLES20.glUseProgram(prog)
+        GLES20.glUniformMatrix4fv(uMvp, 1, false, mvp, 0); GLES20.glUniformMatrix4fv(uSt, 1, false, stm, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0); GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
+        vb.position(0); GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 20, vb); GLES20.glEnableVertexAttribArray(aPos)
+        vb.position(3); GLES20.glVertexAttribPointer(aTex, 2, GLES20.GL_FLOAT, false, 20, vb); GLES20.glEnableVertexAttribArray(aTex)
+        ib.position(0); GLES20.glDrawElements(GLES20.GL_TRIANGLES, nIdx, GLES20.GL_UNSIGNED_SHORT, ib)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        sg.onTouchEvent(e); gd.onTouchEvent(e)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> { lx = e.x; ly = e.y }
+            MotionEvent.ACTION_MOVE -> if (e.pointerCount == 1 && !sg.isInProgress) {
+                val k = fov / height
+                yaw -= (e.x - lx) * k; pitch = (pitch - (e.y - ly) * k).coerceIn(-90f, 90f)
+                lx = e.x; ly = e.y
+            }
+        }
+        return true
+    }
+
+    // Gyro relatif: arah HP saat gyro dinyalakan = arah pandang saat itu
+    override fun onSensorChanged(e: SensorEvent) {
+        val vals = if (e.values.size > 4) e.values.copyOf(4) else e.values
+        val r = FloatArray(16); SensorManager.getRotationMatrixFromVector(r, vals)
+        @Suppress("DEPRECATION")
+        val rot = (context as Activity).windowManager.defaultDisplay.rotation
+        val (ax, ay) = when (rot) {
+            Surface.ROTATION_90 -> SensorManager.AXIS_Y to SensorManager.AXIS_MINUS_X
+            Surface.ROTATION_180 -> SensorManager.AXIS_MINUS_X to SensorManager.AXIS_MINUS_Y
+            Surface.ROTATION_270 -> SensorManager.AXIS_MINUS_Y to SensorManager.AXIS_X
+            else -> SensorManager.AXIS_X to SensorManager.AXIS_Y
+        }
+        val d = FloatArray(16); SensorManager.remapCoordinateSystem(r, ax, ay, d)
+        if (rot != lastRot) { lastRot = rot; ref = null }
+        val r0 = ref ?: d.copyOf().also { ref = it }
+        val r0t = FloatArray(16); Matrix.transposeM(r0t, 0, r0, 0)
+        val rel = FloatArray(16); Matrix.multiplyMM(rel, 0, d, 0, r0t, 0)
+        gm = rel
+    }
+    override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+}

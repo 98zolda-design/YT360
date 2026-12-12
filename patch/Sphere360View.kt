@@ -15,6 +15,7 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
+import android.widget.Toast
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -25,7 +26,7 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-/** Pemutar 360°: video equirectangular dipetakan ke bola, kamera di tengah. Geser = putar, cubit = zoom, gyro opsional. */
+/** Pemutar 360°: equirectangular atau kubus EAC YouTube dipetakan ke bola. Geser = putar, cubit = zoom, ketuk 2x = ganti mode. */
 class Sphere360View(c: Context) : GLSurfaceView(c), GLSurfaceView.Renderer, SensorEventListener {
     var onSurface: ((Surface) -> Unit)? = null
     var onTap: (() -> Unit)? = null
@@ -37,11 +38,13 @@ class Sphere360View(c: Context) : GLSurfaceView(c), GLSurfaceView.Renderer, Sens
         ?: sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
     @Volatile private var gm = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     @Volatile private var newFrame = false
+    @Volatile private var mode = 0
     private var ref: FloatArray? = null
     private var lastRot = -1
     private var yaw = 0f; private var pitch = 0f; private var fov = 60f; private var aspect = 1f
-    private var tex = 0; private var prog = 0; private var st: SurfaceTexture? = null
+    private var tex = 0; private var prog = 0; private var prog2 = 0; private var st: SurfaceTexture? = null
     private var aPos = 0; private var aTex = 0; private var uMvp = 0; private var uSt = 0
+    private var a2Pos = 0; private var u2Mvp = 0; private var u2St = 0; private var u2Alt = 0
     private val stm = FloatArray(16); private val proj = FloatArray(16); private val mvp = FloatArray(16)
     private val t = FloatArray(16); private val view = FloatArray(16)
     private lateinit var vb: FloatBuffer; private lateinit var ib: ShortBuffer; private var nIdx = 0
@@ -52,7 +55,17 @@ class Sphere360View(c: Context) : GLSurfaceView(c), GLSurfaceView.Renderer, Sens
     })
     private val gd = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
-        override fun onSingleTapUp(e: MotionEvent): Boolean { onTap?.invoke(); return true }
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean { onTap?.invoke(); return true }
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            if (prog2 == 0) {
+                Toast.makeText(context, "Mode kubus tidak didukung GPU ini", Toast.LENGTH_SHORT).show()
+            } else {
+                mode = (mode + 1) % 3
+                val n = arrayOf("Mode: Normal (panorama)", "Mode: Kubus EAC", "Mode: Kubus EAC (alternatif)")[mode]
+                Toast.makeText(context, n, Toast.LENGTH_SHORT).show()
+            }
+            return true
+        }
     })
 
     init {
@@ -88,17 +101,69 @@ class Sphere360View(c: Context) : GLSurfaceView(c), GLSurfaceView.Renderer, Sens
 
     private fun sh(type: Int, src: String) = GLES20.glCreateShader(type).also { GLES20.glShaderSource(it, src); GLES20.glCompileShader(it) }
 
+    private fun mkProg(vsSrc: String, fsSrc: String): Int {
+        val p = GLES20.glCreateProgram()
+        GLES20.glAttachShader(p, sh(GLES20.GL_VERTEX_SHADER, vsSrc))
+        GLES20.glAttachShader(p, sh(GLES20.GL_FRAGMENT_SHADER, fsSrc))
+        GLES20.glLinkProgram(p)
+        val ok = IntArray(1); GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok, 0)
+        return if (ok[0] == 0) 0 else p
+    }
+
     override fun onSurfaceCreated(g: GL10?, c: EGLConfig?) {
-        val vs = sh(GLES20.GL_VERTEX_SHADER, """
+        prog = mkProg("""
             uniform mat4 uMvp; uniform mat4 uSt; attribute vec3 aPos; attribute vec2 aTex; varying vec2 vTex;
-            void main(){ gl_Position = uMvp*vec4(aPos,1.0); vTex = (uSt*vec4(aTex,0.0,1.0)).xy; }""")
-        val fs = sh(GLES20.GL_FRAGMENT_SHADER, """
+            void main(){ gl_Position = uMvp*vec4(aPos,1.0); vTex = (uSt*vec4(aTex,0.0,1.0)).xy; }""", """
             #extension GL_OES_EGL_image_external : require
             precision mediump float; varying vec2 vTex; uniform samplerExternalOES uTex;
             void main(){ gl_FragColor = texture2D(uTex, vTex); }""")
-        prog = GLES20.glCreateProgram().also { GLES20.glAttachShader(it, vs); GLES20.glAttachShader(it, fs); GLES20.glLinkProgram(it) }
         aPos = GLES20.glGetAttribLocation(prog, "aPos"); aTex = GLES20.glGetAttribLocation(prog, "aTex")
         uMvp = GLES20.glGetUniformLocation(prog, "uMvp"); uSt = GLES20.glGetUniformLocation(prog, "uSt")
+
+        // Program kubus EAC (layout 3x2: kiri/depan/kanan di baris atas; bawah/belakang/atas di baris bawah)
+        prog2 = mkProg("""
+            uniform mat4 uMvp; attribute vec3 aPos; varying vec3 vDir;
+            void main(){ gl_Position = uMvp*vec4(aPos,1.0); vDir = aPos; }""", """
+            #extension GL_OES_EGL_image_external : require
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
+            precision mediump float;
+            #endif
+            varying vec3 vDir;
+            uniform samplerExternalOES uTex;
+            uniform mat4 uSt;
+            uniform float uAlt;
+            void main() {
+              vec3 d = vDir;
+              vec3 a = abs(d);
+              vec2 c = vec2(0.0);
+              float col = 1.0; float row = 0.0; float rot = 0.0;
+              if (a.z >= a.x && a.z >= a.y) {
+                if (d.z < 0.0) { c = vec2(d.x, d.y) / a.z; col = 1.0; row = 0.0; rot = 0.0; }
+                else { c = vec2(-d.x, d.y) / a.z; col = 1.0; row = 1.0; rot = -1.0; }
+              } else if (a.x >= a.y) {
+                if (d.x > 0.0) { c = vec2(d.z, d.y) / a.x; col = 2.0; row = 0.0; rot = 0.0; }
+                else { c = vec2(-d.z, d.y) / a.x; col = 0.0; row = 0.0; rot = 0.0; }
+              } else {
+                if (d.y > 0.0) { c = vec2(d.x, -d.z) / a.y; col = 2.0; row = 1.0; rot = -1.0; }
+                else { c = vec2(d.x, -d.z) / a.y; col = 0.0; row = 1.0; rot = 1.0; }
+              }
+              c = 1.2732395 * atan(c) * 0.996;
+              if (uAlt > 0.5 && row > 0.5) rot = -rot;
+              vec2 s = c;
+              if (rot < -0.5) s = vec2(c.y, -c.x);
+              else if (rot > 0.5) s = vec2(-c.y, c.x);
+              float x = (col + s.x * 0.5 + 0.5) / 3.0;
+              float y = ((1.0 - row) + s.y * 0.5 + 0.5) / 2.0;
+              gl_FragColor = texture2D(uTex, (uSt * vec4(x, y, 0.0, 1.0)).xy);
+            }""")
+        if (prog2 != 0) {
+            a2Pos = GLES20.glGetAttribLocation(prog2, "aPos")
+            u2Mvp = GLES20.glGetUniformLocation(prog2, "uMvp"); u2St = GLES20.glGetUniformLocation(prog2, "uSt")
+            u2Alt = GLES20.glGetUniformLocation(prog2, "uAlt")
+        }
+
         val ids = IntArray(1); GLES20.glGenTextures(1, ids, 0); tex = ids[0]
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
@@ -115,17 +180,25 @@ class Sphere360View(c: Context) : GLSurfaceView(c), GLSurfaceView.Renderer, Sens
     override fun onSurfaceChanged(g: GL10?, w: Int, h: Int) { GLES20.glViewport(0, 0, w, h); aspect = w.toFloat() / h }
 
     override fun onDrawFrame(g: GL10?) {
-        if (newFrame) { st?.updateTexImage(); st?.getTransformMatrix(stm); newFrame = false }
+        if (newFrame) { newFrame = false; st?.updateTexImage(); st?.getTransformMatrix(stm) }
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         Matrix.setIdentityM(t, 0); Matrix.rotateM(t, 0, pitch, 1f, 0f, 0f); Matrix.rotateM(t, 0, yaw, 0f, 1f, 0f)
         if (gyro) Matrix.multiplyMM(view, 0, t, 0, gm, 0) else System.arraycopy(t, 0, view, 0, 16)
         Matrix.perspectiveM(proj, 0, fov, aspect, 0.1f, 10f)
         Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
-        GLES20.glUseProgram(prog)
-        GLES20.glUniformMatrix4fv(uMvp, 1, false, mvp, 0); GLES20.glUniformMatrix4fv(uSt, 1, false, stm, 0)
+        val m = mode
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0); GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex)
-        vb.position(0); GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 20, vb); GLES20.glEnableVertexAttribArray(aPos)
-        vb.position(3); GLES20.glVertexAttribPointer(aTex, 2, GLES20.GL_FLOAT, false, 20, vb); GLES20.glEnableVertexAttribArray(aTex)
+        if (m == 0 || prog2 == 0) {
+            GLES20.glUseProgram(prog)
+            GLES20.glUniformMatrix4fv(uMvp, 1, false, mvp, 0); GLES20.glUniformMatrix4fv(uSt, 1, false, stm, 0)
+            vb.position(0); GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 20, vb); GLES20.glEnableVertexAttribArray(aPos)
+            vb.position(3); GLES20.glVertexAttribPointer(aTex, 2, GLES20.GL_FLOAT, false, 20, vb); GLES20.glEnableVertexAttribArray(aTex)
+        } else {
+            GLES20.glUseProgram(prog2)
+            GLES20.glUniformMatrix4fv(u2Mvp, 1, false, mvp, 0); GLES20.glUniformMatrix4fv(u2St, 1, false, stm, 0)
+            GLES20.glUniform1f(u2Alt, if (m == 2) 1f else 0f)
+            vb.position(0); GLES20.glVertexAttribPointer(a2Pos, 3, GLES20.GL_FLOAT, false, 20, vb); GLES20.glEnableVertexAttribArray(a2Pos)
+        }
         ib.position(0); GLES20.glDrawElements(GLES20.GL_TRIANGLES, nIdx, GLES20.GL_UNSIGNED_SHORT, ib)
     }
 

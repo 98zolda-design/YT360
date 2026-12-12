@@ -8,7 +8,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: unzip -o YT360-project.zip
+      - run: |
+          [ -f YT360-project.zip ] && unzip -o YT360-project.zip || true
+          sed -i 's/v0.24.6/v0.27.1/' app/build.gradle
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4

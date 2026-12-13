@@ -11,10 +11,17 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.view.Gravity
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -25,7 +32,7 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-/** Pemutar 360°: panorama / 3D / kubus EAC dipetakan ke bola. Geser = putar, cubit = zoom, ketuk 2x = ganti mode. */
+/** Pemutar 360°: panorama / 3D / kubus EAC dipetakan ke bola. Geser = putar, cubit = zoom, tombol di atas = ganti mode. */
 class Sphere360View(c: Context) : GLSurfaceView(c), GLSurfaceView.Renderer, SensorEventListener {
     var onSurface: ((Surface) -> Unit)? = null
     var onTap: (() -> Unit)? = null
@@ -34,7 +41,45 @@ class Sphere360View(c: Context) : GLSurfaceView(c), GLSurfaceView.Renderer, Sens
 
     private val names = arrayOf("Normal", "3D atas-bawah", "3D kiri-kanan", "Kubus A", "Kubus B", "Mentah")
     @Volatile private var mode = 0
-    fun cycleMode(): String { mode = (mode + 1) % names.size; return names[mode] }
+    private var overlay: View? = null
+    private val modeBtns = ArrayList<Button>()
+
+    private fun paintButtons() {
+        modeBtns.forEachIndexed { i, b ->
+            b.setBackgroundColor(if (i == mode) 0xFFFFC107.toInt() else 0xFFDDDDDD.toInt())
+            b.setTextColor(0xFF000000.toInt())
+        }
+    }
+    fun setMode(i: Int) { mode = i; post { paintButtons() } }
+    fun cycleMode(): String { setMode((mode + 1) % names.size); return names[mode] }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        post { addOverlay() }
+    }
+
+    // Deretan tombol mode di atas layar, dipasang otomatis di induk view ini
+    private fun addOverlay() {
+        if (overlay != null) return
+        val p = parent as? ViewGroup ?: return
+        val d = resources.displayMetrics.density
+        val pad = (6 * d).toInt()
+        val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; setPadding(pad, pad, pad, pad) }
+        names.forEachIndexed { i, n ->
+            val b = Button(context).apply {
+                text = n; textSize = 12f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                setOnClickListener { setMode(i) }
+            }
+            modeBtns.add(b)
+            row.addView(b, LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, 0, pad, 0) })
+        }
+        val sv = HorizontalScrollView(context).apply { addView(row); setBackgroundColor(0x66000000) }
+        val lp: ViewGroup.LayoutParams =
+            if (p is FrameLayout) FrameLayout.LayoutParams(-1, -2, Gravity.TOP) else ViewGroup.LayoutParams(-1, -2)
+        p.addView(sv, lp)
+        overlay = sv
+        paintButtons()
+    }
 
     private val sm = c.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val rv: Sensor? = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
@@ -58,7 +103,11 @@ class Sphere360View(c: Context) : GLSurfaceView(c), GLSurfaceView.Renderer, Sens
     })
     private val gd = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent) = true
-        override fun onSingleTapConfirmed(e: MotionEvent): Boolean { onTap?.invoke(); return true }
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            onTap?.invoke()
+            overlay?.let { it.visibility = if (it.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+            return true
+        }
     })
 
     init {

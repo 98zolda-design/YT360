@@ -11,6 +11,9 @@ jobs:
       - run: |
           [ -f YT360-project.zip ] && unzip -o YT360-project.zip || true
           sed -i 's/v0.24.6/v0.27.1/' app/build.gradle
+          [ -d patch ] && cp -f patch/*.kt app/src/main/java/app/yt360/ || true
+          sed -i 's/if (newFrame) { st?.updateTexImage(); st?.getTransformMatrix(stm); newFrame = false }/if (newFrame) { newFrame = false; st?.updateTexImage(); st?.getTransformMatrix(stm) }/' app/src/main/java/app/yt360/Sphere360View.kt
+          sed -i 's/status = TextView(this)$/status = TextView(this).apply { text = "Build #${{ github.run_number }}" }/' app/src/main/java/app/yt360/MainActivity.kt
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
